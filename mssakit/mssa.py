@@ -1,29 +1,26 @@
 import sys
 import numpy as np
-import scipy as sc
 from numpy import *
 from array import *
 from numpy.linalg import *
 from scipy.linalg import *
 from matplotlib.pyplot import *
-import matplotlib as mpl
 from numpy.linalg import *
 from scipy.interpolate import *
 from tqdm import tqdm
-from scipy.signal import lfilter,periodogram
-from matplotlib.ticker import (AutoMinorLocator, MultipleLocator)
+from scipy.signal import lfilter
 
 from mssakit.pca import *
 import mssakit.toolbox as tool
 import mssakit.time_analysis as time
 import warnings
 
+from mssakit.toolbox_mssakit_TB import RC_spatial
+from mssakit.varimax_TB import varimax_fun_TB
 from mssakit.toolbox_mssakit_TB import rc_diagonal_average
 from mssakit.toolbox_mssakit_TB import pc_lfilter
 from mssakit.toolbox_mssakit_TB import rc_lfilter
-from mssakit.toolbox_mssakit_TB import PC_RC_mssakit_raw
-from mssakit.toolbox_mssakit_TB import RC_spatial
-
+#from mssakit.toolbox_mssakit_TB import PC_RC_mssakit_raw ## not used any longer, but equivalent to pc_lfilter and rc_lfilter.
 
 class mssa:
     '''Performs MSSA decomposition on multivariate time series.
@@ -211,19 +208,17 @@ class mssa:
         if varimax:            
             # Rotate only the components with % of eigenvalues > 1%
             Sm = nonzero(eigval/sum(eigval)>0.01)[0][-1]+1              # select the index Sm where % explained>= 1%
-            
-            EVsc = EV[:,:Sm]@diag(EW[:Sm])                              # cross product eigenvectors EV with singular values to scale them appropriately
-            EVr = zeros((M,D,Sm))                                       # create empty arrar of size M,D3,Sm and place values of EVsc in there
-            for k in range(Sm):
-                EVr[:,:,k] = reshape(EVsc[:,k],(D,M)).T                 # EVr corresponds to S in Groth and Ghil 2011
-                
             ##### Apply varimax rotation
-            dummy,Tv = tool.varimax_fun((EVr))                      # Tv = Rotation matrix T from eq. 9 in (GG2011)                                              #, see toolbox.varimax_fun for annotations. Also Groth & Ghil 2011. 
+            Tv,it,hist = varimax_fun_TB(EV=EV,EW=EW,Sm=Sm,M=M, D=D)                      # Tv = Rotation matrix T from eq. 9 in (GG2011)    
+            print(f"varimax iterations {it}")
             EV0 = copy(EV)                                              #retain original USV
             EU0 = copy(EU)
+            EW0=  copy(EW)
             self.EV0 = EV0
+            self.EW0 = EW0
+            self.EU0 = EU0
+            self.Sm = Sm
             self.Tv = Tv
-            EW0 = EW.copy()
             eigval0 = copy(eigval)
 
             #rotate EV, EU
@@ -275,15 +270,10 @@ class mssa:
             self.RC_rot_spatial = RC_rot_Spatial
 
         #Compute freq stats from eigenvectors instead of the MSSA PCs
-        #self.F = time.dominant_freq(A,fs=sampling_interval)
-        #self.T, self.sigma_T = time.dominant_period(A,fs=sampling_interval,uncertainty=True)
-        if M*D >L: #left vectors are eigenbase - > EU
-                self.F = time.dominant_freq(EU,fs=sampling_interval) 
-                self.T, self.sigma_T = time.dominant_period(EU,fs=sampling_interval,uncertainty=True)
-
-        elif L > M*D: #right vectors form eigenbase -> EV
-                self.F = time.dominant_freq(EV,fs=sampling_interval) 
-                self.T, self.sigma_T = time.dominant_period(EV,fs=sampling_interval,uncertainty=True)        
+        self.F = time.dominant_freq(EU,fs=sampling_interval) 
+        self.T = 1/(self.F) #
+        #self.T, self.sigma_T = time.dominant_period(EU,fs=sampling_interval,uncertainty=True)
+        
        
 
         if run_with_checks:
