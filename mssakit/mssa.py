@@ -21,6 +21,7 @@ from mssakit.toolbox_mssakit_TB import rc_diagonal_average
 from mssakit.toolbox_mssakit_TB import pc_lfilter
 from mssakit.toolbox_mssakit_TB import rc_lfilter
 #from mssakit.toolbox_mssakit_TB import PC_RC_mssakit_raw ## not used any longer, but equivalent to pc_lfilter and rc_lfilter.
+from mssakit.mssa_red_noise_TB import fit_ar1_pure
 
 class mssa:
     '''Performs MSSA decomposition on multivariate time series.
@@ -149,7 +150,7 @@ class mssa:
         self.ts = ts #data (time, channels)
         self.t = squeeze(t) #time_values
         self.sampling_interval = sampling_interval
-        
+        self.pre_pca = pre_pca
         if pre_pca: # perform initial PCA, used as input to MSSA
             ts_pca = pca(ts)
             pc = ts_pca.PC
@@ -254,7 +255,8 @@ class mssa:
             
         self.left_vectors = EU
         self.right_vectors = EV
-        self.singularvalue = S_rotated_sorted
+        if varimax:
+            self.singularvalue = S_rotated_sorted
         self.eigenvalue = eigval
         self.var_expl_mssa =  np.around((self.eigenvalue / self.eigenvalue.sum() * 100),3) # store amount of variance that is explained by each ST-PCs
 
@@ -263,6 +265,7 @@ class mssa:
 
         PC_rot = xtde @ EV[:,:NC] # PC = X @ V
         RC_rot = rc_diagonal_average(V=EV, PC = (PC_rot), M=M) 
+        
         self.mssa_PC = PC_rot
         self.mssa_RC = RC_rot
         if pre_pca:
@@ -332,104 +335,165 @@ class mssa:
 
                         
 
-    def mcmssa(self, Ns=100, norotate=[]):        
+    def mcmssa(self, Ns=100,  significance_level=95.0,two_sided = True, ar1_test = 'fit_ar1_pure_trace',
+            frame="ST",  seed=None): 
         ''' Applying Monte Carlo to the MSSA
-                
+
         Parameters
-        ------------    
+        ------------
         Ns : int
             Number of surrogates. The default is 100.
-        
-        norotate : list
-            The list of index of non-rotated T-EOF. The default is []
-               
+            NOTE: 100 is adequate for a 95% bound, NOT for 99%. With
+            method="higher" the 99th percentile of 100 surrogates IS the ensemble
+            maximum. Use Ns >= 500 for levels above 97.5.
 
-        Atributes
-        ---------
-        Ns : surrogates
+        significance_level : float, ~90-99
+            Level of the significance test. See the NOTE at
+            significance_threshhold_upper for how it maps onto a percentile.
         
-        n_sign_95 : number of significant st-pcs above 95% percentile
+        frame : str
+            "ST" -> Table B1 row 3, scaled target rotation of ST-EOFs (default, suggested by GG2015).
+            "T"  -> Table B1 row 4, scaled target rotatio n of T-EOFs.
 
-        siglevel_value : array, shape (sign_perct, mssa_modes) -> contain the surrogate eigenvalue at the percentages in sign_use to plot vertical error bars in spectral plots. 
+        two_sided : Bool
+            True  -> upper bound at 50 + level/2, lower at 50 - level/2
+            False -> upper bound at level, lower at 100 - level
 
-        self.sign_mask : array, shape (sign_perct, mssa_modes) -> True if significant at given level
-        
-        eigenvalue_suro : numpy.ndarray
-            The eigenvalue of the surrogates
-        
+        seed : int | None
+            None -> unseeded (production default). An int makes the ensemble
+            reproducible.
+        Attributes
+        ----------
+        significance_level, Ns, frame
+
+        siglevel_value : array, shape (2, mssa_modes)
+            Rows [lower, upper]: surrogate eigenvalue at each bound, for vertical
+            error bars. NOTE: this replaces the old (n_levels, K) array, so plotting
+            code that indexes nine percentile rows must be adapted.
+
+        sign_mask : array, shape (mssa_modes,)
+            True if the mode is significant at the upper bound AND was tested.
+
+        eigenvalue_suro : numpy.ndarray, shape (Ns, mssa_modes)
+            Lambda_Procrustes of each surrogate realisation.
+
+        n_sign : int
+            Significant tested modes, same value under the legacy name, and the
+            number of excluded modes.
+
+        expected_false_positives : float
+            K times the one-sided tail probability implied by the upper bound.
         '''
-        if hasattr(self, 'pca_PC'):
-            y = self.pca_PC
-        else:
-            y = self.ts
-        self.Ns = Ns # retrievable attribute    
-        N,D = y.shape
-
+        y = self.pca_PC if hasattr(self, "pca_PC") else self.ts
+        N, D = y.shape
         M = self.M
-        L = N - M+1
-        N2 = max(L,D*M)        
+        L = N - M + 1
+        K = self.eigenvalue.size
         
-        iin=0 # initiate loop        
-        nn0 = [0]
-        nn = []
+        h = max(L, D * M) # X = h^(1/2) P Sigma E' with # h = max(L, D*M)
 
-        while (len(nn0)!=len(nn)) and (iin<3):            
-            nn0 = copy(nn)
+        assert self.left_vectors.shape[1] == K, \
+            "left_vectors must carry K = min(L, D*M) columns (full_matrices=False)"
+        
+        rng = np.random.default_rng(seed) if seed is not None else np.random.default_rng()
+
+        significance_threshhold_upper = 50 + (significance_level / 2) if two_sided \
+            else significance_level
+        significance_threshhold_lower = 50 - (significance_level / 2) if two_sided \
+            else 100 - significance_level
+
+        #initialise
+        siglevel_upper = siglevel_lower = None
+        Wn = None
+        sign_mask = zeros(K, dtype=bool)
+                                    
+        Lambda_Procrustes = zeros((Ns, K))
+        idx = hankel(arange(L), arange(N - M, N))
+
+        #estimate red noise parameters
+        if ar1_test not in ('ar1fitcomptr','fit_ar1_pure_trace','fit_ar1_pure_moment'):
+            raise ValueError("ar1_test must be one of (ar1fitcomptr,fit_ar1_pure_trace,fit_ar1_pure_moment)")
+        if ar1_test == 'fit_ar1_pure_trace':
+            if self.pre_pca: 
+                alpha, gamma,info = fit_ar1_pure(y = self.pca_PC, M=self.M, cov='trajectory', check = False) #
+            else:
+                alpha, gamma,info = fit_ar1_pure(y = self.ts, M=self.M, cov='trajectory', check = False) #
+        elif ar1_test == 'ar1fitcomptr':
+            alpha, gamma = tool.ar1fitcomptr(self.left_vectors, self.trajectory_matrix, n=[])    
+
+        assert np.asarray(alpha).shape == (D,) and np.asarray(gamma).shape == (D,), \
+        "ar1fitcomptr must return one (alpha, gamma) per channel, shape (D,)"
+        
+        ##############################################################################                          
+        # potentially place this whole section into a function
+        ##############################################################################
+
+        #build RedNoise realisations
+        WhiteNoise_r = zeros((N, D, Ns))
+        RedNoise_r = zeros((N, D, Ns))
+        for k in range(D):
+            for n in range(Ns):
+                temp = rng.normal(0, 1, size=(N))
+                WhiteNoise_r[:, k, n] = temp
+        for k in range(D):
+            RedNoise_r[:, k, :] = lfilter(np.array([sqrt(alpha[k])]), #sqrt because alpha is acutally alpha**2
+                                        np.array([1, -gamma[k]]),
+                                        WhiteNoise_r[:, k, :], axis=0)   # red noise realizations (r)
+
+        # loop ober the amount of realisations Ns, compute Lambda_Procrustes.
+        for n in tqdm(range(Ns)):
+            Yn = np.zeros((L,self.M,D)) 
+            idx = hankel(np.arange(L),np.arange(N-M,N))
+            for d in range(D):
+                xin = RedNoise_r[:,d,n]
+                Yn[:,:,d] = (xin[idx])
+            Yn = np.reshape(Yn.swapaxes(1,2),(L,D*M))
+
+            #potential speed implementation, derive 
+            # lam2, Ur = np.linalg.eigh((Yn @ Yn.T) / h)
+            # sigma = sqrt(lam2)
+            #Vr = (Yn.T @ Ur) / (sqrt(h) * sigma)
+            # where Vr = vn, Ur = un, sigma = wn (check!)
+            un, wn, vn = np.linalg.svd(Yn / sqrt(h), full_matrices=False)
+            if frame == "ST":
+                E_r, sigma_r = vn.T, wn.copy()                                   # ST-EOFs, Σ_R
+                E_at_Sigma = self.right_vectors@np.diag((sqrt(self.eigenvalue))) #third&fourth parameter in 10b GG15 
+                target = E_at_Sigma
+            else:
+                E_r, sigma_r = un.copy(), wn.copy()                              # T-EOFs (P_R), Σ_P
+                P_at_Sigma = self.left_vectors@np.diag((sqrt(self.eigenvalue)))
+                target = P_at_Sigma
+
+            P_proc = (E_r * sigma_r[None,:]).T @ target                         # Eq 10b left hand side indicated by matrix P_proc
+            up, sp, vp = np.linalg.svd(P_proc)                                  # right hand side Eq 10b
+            Te = np.real(up @ vp)                                               # 10a Te = U @ V^T (vp is already transposed in output of svd)
+            Lambda_Procrustes [n,:] = np.diag(Te.T@np.diag(sigma_r**2)@Te)      # eq 11 (GG 2015)
+            #Wn_wrong[n,:] = np.diag(Te.T@np.diag(wn)@Te)**2                    # eq 11 (!) squared -> directly calculates eigenvalue instead of singular value (see below: self.eigenvalue_suro = Wn)
             
-            alpha,gamma = tool.ar1fitcomptr(self.left_vectors,self.trajectory_matrix,n=norotate)   ### estimate alpha and gamma parameter to create red noise realizations. 
-            #                                                                                       Norotate contains significant T-EOFs (?) that are excluded from the data that the red noise parameters are fit to.
-            #                                                                                       Following AS1996 and GG2015 methodology regarding composite null-hypothesis
-            #  for annotations, see tool.ar1fitcomptr            
-            r = np.zeros((N,D,Ns))
-            #Wn = zeros((Ns,self.left_vectors.shape[1]))
-            R = np.zeros((N,D,Ns))
-            for k in range(D):                                                                          # white noise realizations (R)
-                for n in range(Ns):
-                    temp=np.random.default_rng().normal(0, 1, size=(N))
-                    R[:,k,n]=temp
-            
-            idx=hankel(np.arange(L),np.arange(N-M,N))
-            for k in range(D):       
-                r[:,k,:] = lfilter(np.array([np.sqrt(alpha[k])]),np.array([1,-gamma[k]]),R[:,k,:],axis=0)    # red noise realizations (r)
-                                                                                                          ## square root of alpha is used to ensure the variance of red noise is correctly scale      
-            
-            Lambda_Procrustes = np.zeros((Ns,self.left_vectors.shape[1]))
-            for n in tqdm(range(Ns)):                               
-                Yn = np.zeros((L,self.M,D))
-                for d in range(D):
-                    xin = r[:,d,n]
-                    Yn[:,:,d] = (xin[idx])
-                Yn = np.reshape(Yn.swapaxes(1,2),(L,D*M))
-                un,wn,vn = svd(Yn/np.sqrt(N2),full_matrices=False)                                 # Yn is the trajectory matrix of each surrogate (L, M, D) - Reshaped to 2D -> (L, D*M). Normalized by the maximum of L & D*M
-                vn = vn.T
-                                                                                                # These steps introduce the Procrustes rotation... formulas from Groth&Ghil 2015
-                pn = (un@np.diag(wn)).T@(self.left_vectors@np.diag(self.singularvalue))               # eq 10B (GG2015): E_r = U_n, Sigma_R = wn ), self.left_vectors (= data_left_singular_vectors = EU, self.singuularvalue = EW )
-                                                                                                # (E_r @ Sigma_R)^T @   E_data @ Sigma_data  == USV'
-                up,sp,vp = svd(pn)                                                              # eq 10b right hand side gives U S V' 
-                Te = np.real(up)@np.real(vp)                                                          # eq 10a  , thus
-                #Wn_wrong[n,:] = np.diag(Te.T@np.diag(wn)@Te)**2                                             # eq 11 (!) squared -> directly calculates eigenvalue instead of singular value (see below: self.eigenvalue_suro = Wn)
-                Lambda_Procrustes [n,:] = np.diag(Te.T@np.diag(wn**2)@Te)   
-                Wn = Lambda_Procrustes.copy()
-            iin+=1
-            per_choice = np.asarray([1, 2.5, 5, 10, 50, 90, 95, 97.5, 99])
-            self.per_choice = per_choice
+            # SPEED: ((sigma_r[:, None] * Te) ** 2).sum(axis=0) avoids building
+            # the (K, K) diagonal matrix and then extracting its diagonal.
+        Wn = Lambda_Procrustes.copy()
+        ###########################################################################################
+        
+        siglevel_upper = np.percentile(Wn, significance_threshhold_upper, axis=0, method="higher") #for CI plotting & significance bool
+        siglevel_lower =np.percentile(Wn, significance_threshhold_lower, axis=0, method="lower") #for CI plotting
+        sign_mask = zeros(K, dtype=bool)
+        sign_mask = self.eigenvalue > siglevel_upper
+        
 
-            n_levels = len(per_choice)          # 9
-            K = self.eigenvalue.size            # = left_vectors.shape[1]
+        self.significance_level = significance_level
+        self.Ns = Ns
+        self.frame = frame
 
-            # --- significance thresholds, vectorised over modes -------------------
-            Wn_sorted = np.sort(Wn, axis=0)                              # (Ns, K)
-            idx = np.minimum((Ns * per_choice / 100).astype(int), Ns - 1)  # clamp
-            siglevel_val = Wn_sorted[idx, :]                             # (n_levels, K)
 
-            # --- boolean significance mask ---------------------------------------
-            # sign_mask[i, k] is True  <=>  eigenvalue[k] > siglevel_val[i, k]
-            sign_mask = self.eigenvalue[None, :] > siglevel_val           # (n_levels, K) bool
+        self.siglevel_upper = siglevel_upper
+        self.siglevel_lower = siglevel_lower
+        self.siglevel_value = np.vstack([siglevel_lower, siglevel_upper])   # (2, K)
+        
+        self.n_sign = int(sign_mask.sum())
+        self.sign_mask = sign_mask
 
-            # --- single headline count -------------------------------------------
-            i95 = int(np.where(per_choice == 95)[0][0])
-            n_sign_95 = int(sign_mask[i95].sum())
-
-            self.siglevel_value = siglevel_val
-            self.sign_mask = sign_mask
-            self.n_sign_95 = n_sign_95
+        fp_rate = (100.0 - significance_threshhold_upper) / 100.0
+        self.expected_false_positives = fp_rate * K
+        
+        self.eigenvalue_suro = Wn
