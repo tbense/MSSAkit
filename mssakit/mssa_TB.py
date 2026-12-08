@@ -336,7 +336,7 @@ class mssa:
                         
 
     def mcmssa(self, Ns=100,  significance_level=95.0,two_sided = True, ar1_test = 'fit_ar1_pure_trace',
-            frame="ST",  seed=None): 
+            frame="ST",fast = True,  seed=None): 
         ''' Applying Monte Carlo to the MSSA
 
         Parameters
@@ -401,14 +401,16 @@ class mssa:
             else significance_level
         significance_threshhold_lower = 50 - (significance_level / 2) if two_sided \
             else 100 - significance_level
-
         #initialise
         siglevel_upper = siglevel_lower = None
         Wn = None
-        sign_mask = zeros(K, dtype=bool)
-                                    
+        sign_mask = zeros(K, dtype=bool)                            
         Lambda_Procrustes = zeros((Ns, K))
+        #Lambda_Procrustes2 = copy (Lambda_Procrustes)
         idx = hankel(arange(L), arange(N - M, N))
+        
+        E_at_Sigma = self.right_vectors * sqrt(self.eigenvalue)[None, :]
+        P_at_Sigma = self.left_vectors  * sqrt(self.eigenvalue)[None, :]
 
         #estimate red noise parameters
         if ar1_test not in ('ar1fitcomptr','fit_ar1_pure_trace','fit_ar1_pure_moment'):
@@ -424,9 +426,6 @@ class mssa:
         assert np.asarray(alpha).shape == (D,) and np.asarray(gamma).shape == (D,), \
         "ar1fitcomptr must return one (alpha, gamma) per channel, shape (D,)"
         
-        ##############################################################################                          
-        # potentially place this whole section into a function
-        ##############################################################################
 
         #build RedNoise realisations
         WhiteNoise_r = zeros((N, D, Ns))
@@ -439,41 +438,63 @@ class mssa:
             RedNoise_r[:, k, :] = lfilter(np.array([sqrt(alpha[k])]), #sqrt because alpha is acutally alpha**2
                                         np.array([1, -gamma[k]]),
                                         WhiteNoise_r[:, k, :], axis=0)   # red noise realizations (r)
-
-        # loop ober the amount of realisations Ns, compute Lambda_Procrustes.
+        
         for n in tqdm(range(Ns)):
-            Yn = np.zeros((L,self.M,D)) 
-            idx = hankel(np.arange(L),np.arange(N-M,N))
-            for d in range(D):
-                xin = RedNoise_r[:,d,n]
-                Yn[:,:,d] = (xin[idx])
-            Yn = np.reshape(Yn.swapaxes(1,2),(L,D*M))
-
-            #potential speed implementation, derive 
-            # lam2, Ur = np.linalg.eigh((Yn @ Yn.T) / h)
-            # sigma = sqrt(lam2)
-            #Vr = (Yn.T @ Ur) / (sqrt(h) * sigma)
-            # where Vr = vn, Ur = un, sigma = wn (check!)
-            un, wn, vn = np.linalg.svd(Yn / sqrt(h), full_matrices=False)
-            if frame == "ST":
-                E_r, sigma_r = vn.T, wn.copy()                                   # ST-EOFs, Σ_R
-                E_at_Sigma = self.right_vectors@np.diag((sqrt(self.eigenvalue))) #third&fourth parameter in 10b GG15 
-                target = E_at_Sigma
+            if fast and D*M > L:
+                G  = zeros((L, L))
+                ST = zeros((L, K)) if frame == "ST" else None
+                for d in range(D):
+                    xin = RedNoise_r[:, d, n]
+                    Xd  = zeros((L, M))
+                    for m in range(M):
+                        Xd[:, m] = xin[m:m + L]
+                    G += Xd @ Xd.T
+                    if frame == "ST":
+                        ST += Xd @ E_at_Sigma[d*M:(d+1)*M, :]
+                lam2, Ur = np.linalg.eigh(G / h)              # (L, L), cheap
+                o_sort   = np.argsort(lam2)[::-1]             # eigh does not sort
+                lam2     = np.maximum(lam2[o_sort], 0.0)
+                Ur       = Ur[:, o_sort][:, :K]
+                sigma_r  = np.sqrt(lam2[:K])
+                if frame == "ST":
+                    P_proc = (Ur.T @ ST) / sqrt(h)            # == (V Sigma)' target
+                else:
+                    P_proc = (Ur * sigma_r[None, :]).T @ P_at_Sigma
             else:
-                E_r, sigma_r = un.copy(), wn.copy()                              # T-EOFs (P_R), Σ_P
-                P_at_Sigma = self.left_vectors@np.diag((sqrt(self.eigenvalue)))
-                target = P_at_Sigma
+                Yn = zeros((L, self.M, D))
+                for d in range(D):
+                    xin = RedNoise_r[:, d, n]
+                    Yn[:, :, d] = xin[idx]
+                Yn = np.reshape(Yn.swapaxes(1, 2), (L, D*M))
+                if fast:
+                    lam2, Ur = np.linalg.eigh((Yn @ Yn.T) / h)
+                    o_sort   = np.argsort(lam2)[::-1]
+                    lam2     = np.maximum(lam2[o_sort], 0.0)
+                    Ur       = Ur[:, o_sort][:, :K]
+                    sigma_r  = np.sqrt(lam2[:K])
+                    if frame == "ST":
+                        E_sigma = (Yn.T @ Ur) / sqrt(h)       # == V Sigma, no /sigma
+                        P_proc  = E_sigma.T @ E_at_Sigma
+                    else:
+                        P_proc  = (Ur * sigma_r[None, :]).T @ P_at_Sigma
+                else:  ## original, kept to check fast versions!
+                    un, wn, vn = np.linalg.svd(Yn / sqrt(h), full_matrices=False)
+                    if frame == "ST":
+                        P_proc  = (vn.T[:, :K] * wn[:K][None, :]).T @ E_at_Sigma
+                        sigma_r = wn[:K].copy()
+                    else:
+                        P_proc  = (un[:, :K] * wn[:K][None, :]).T @ P_at_Sigma
+                        sigma_r = wn[:K].copy()
 
-            P_proc = (E_r * sigma_r[None,:]).T @ target                         # Eq 10b left hand side indicated by matrix P_proc
-            up, sp, vp = np.linalg.svd(P_proc)                                  # right hand side Eq 10b
-            Te = np.real(up @ vp)                                               # 10a Te = U @ V^T (vp is already transposed in output of svd)
+            up, _, vp = np.linalg.svd(P_proc, full_matrices=False)
+            Te = np.real(up @ vp)
+            #Lambda_Procrustes[n, :] = ((sigma_r[:, None] * Te) ** 2).sum(axis=0) == same as below
             Lambda_Procrustes [n,:] = np.diag(Te.T@np.diag(sigma_r**2)@Te)      # eq 11 (GG 2015)
-            #Wn_wrong[n,:] = np.diag(Te.T@np.diag(wn)@Te)**2                    # eq 11 (!) squared -> directly calculates eigenvalue instead of singular value (see below: self.eigenvalue_suro = Wn)
-            
-            # SPEED: ((sigma_r[:, None] * Te) ** 2).sum(axis=0) avoids building
-            # the (K, K) diagonal matrix and then extracting its diagonal.
+
         Wn = Lambda_Procrustes.copy()
-        ###########################################################################################
+        #Wn2 = Lambda_Procrustes2.copy()
+        #self.Wn2 = Wn2
+
         
         siglevel_upper = np.percentile(Wn, significance_threshhold_upper, axis=0, method="higher") #for CI plotting & significance bool
         siglevel_lower =np.percentile(Wn, significance_threshhold_lower, axis=0, method="lower") #for CI plotting
